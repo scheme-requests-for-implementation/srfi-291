@@ -1,0 +1,494 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SRFI proposal: Fetch-style HTTP client</title>
+  <link rel="stylesheet" href="https://srfi.schemers.org/srfi.css">
+  <!-- SPDX-FileCopyrightText: 2026 Julián Herrera
+       SPDX-License-Identifier: MIT -->
+</head>
+<body>
+<h1>Fetch-style HTTP client</h1>
+<p>by Julián Herrera</p>
+<p><em>Author's proposed draft 0.3 — 11 December 2026. Author review copy. Not submitted; no SRFI number has been assigned.</em></p>
+
+<h2 id="status">Status</h2>
+<p>For editor's use only.</p>
+
+<h2 id="abstract">Abstract</h2>
+<p>This SRFI specifies a synchronous HTTP client interface for Scheme based on the WHATWG Fetch and URL standards. Requests and responses have inspectable metadata and one-shot bodies represented by binary input ports. The interface supports streamed uploads and downloads, body cloning, headers, redirects, JSON in the representation of SRFI 180, multipart form data, cancellation, and deadlines. It is designed for general-purpose Scheme applications rather than browser security contexts. HTTP error statuses are ordinary responses, whereas failures to obtain or consume a response are exceptions. Calls compose with existing Scheme concurrency facilities without requiring a particular thread, future, socket, or event-loop API.</p>
+
+<h2 id="contents">Table of contents</h2>
+<ul>
+  <li><a href="#issues">Issues</a></li>
+  <li><a href="#rationale">Rationale</a></li>
+  <li><a href="#specification">Specification</a>
+    <ol>
+      <li><a href="#conventions">Conventions and scope</a></li>
+      <li><a href="#urls">URLs and origins</a></li>
+      <li><a href="#headers">Headers</a></li>
+      <li><a href="#options">Request options and parameters</a></li>
+      <li><a href="#requests">Requests</a></li>
+      <li><a href="#fetch">Fetching and redirects</a></li>
+      <li><a href="#responses">Responses</a></li>
+      <li><a href="#bodies">Body ports, consumption and cloning</a></li>
+      <li><a href="#json">JSON</a></li>
+      <li><a href="#forms">Form data</a></li>
+      <li><a href="#cancellation">Cancellation and timeouts</a></li>
+      <li><a href="#errors">Exceptions</a></li>
+      <li><a href="#transport">HTTP transport and security</a></li>
+      <li><a href="#deviations">Differences from WHATWG Fetch</a></li>
+      <li><a href="#examples">Examples</a></li>
+      <li><a href="#exports">Exported identifiers</a></li>
+    </ol>
+  </li>
+  <li><a href="#implementation">Implementation</a></li>
+  <li><a href="#tests">Conformance tests</a></li>
+  <li><a href="#references">References</a></li>
+  <li><a href="#acknowledgements">Acknowledgements</a></li>
+  <li><a href="#copyright">Copyright</a></li>
+</ul>
+
+<h2 id="issues">Issues</h2>
+<p>The working library name is <code>(net fetch)</code>; the editors will assign a numbered SRFI library name. The sample implementation and automated tests are available. Review is particularly welcome on the portability of the WHATWG URL model, the mandatory streaming and cancellation guarantees, and interoperability of multipart field-name and filename decoding. The specification below defines a concrete API for discussion; it does not require the public APIs or internal representations of the sample implementation.</p>
+
+<h2 id="rationale">Rationale</h2>
+<p>HTTP is a fundamental application protocol, but Scheme applications cannot presently rely on a common high-level HTTP client interface across implementations. Existing clients differ in argument conventions, representations of responses, how bodies are streamed, when errors are raised, and how redirects and cancellation are handled. Code written against a particular client's connection or port extensions is often difficult to reuse elsewhere.</p>
+<p>Fetch provides a recognizable model for issuing requests and inspecting responses, and the WHATWG URL standard provides a deterministic, extensively tested model for resolving and serializing the URLs used by Fetch. Adopting these standards makes it possible to specify behavior without defining a new URL grammar or attempting to standardize HTTP from first principles. A Scheme interface should not, however, depend on JavaScript promises, the DOM, or a browser's origin and credential-management policies.</p>
+<p>Scheme already has binary ports, parameter objects, exceptions, and native representations of structured data. Binary ports permit programs to consume HTTP responses incrementally, with bounded application memory, and to send data produced by other libraries. An explicit response object permits callers to inspect HTTP statuses and headers before deciding whether to consume a body. A single-use body and explicit cloning clarify ownership without making every response a buffered bytevector. Cancellation signals and dynamically scoped defaults are orthogonal to the mechanism by which the application runs concurrent computations.</p>
+<p>Existing facilities, including Guile's web client, Gauche's <code>rfc.http</code>, CHICKEN's HTTP libraries, Gerbil's requests, Racket's http-easy, Chibi's HTTP client, and John Cowan's earlier HTTP request proposal, demonstrate the demand for this functionality. This proposal offers a common interface rather than requiring implementations to replace those facilities. Server-side adaptations of Fetch such as node-fetch and Undici also demonstrate the usefulness of retaining the request/response model while making manual redirects inspectable and relaxing browser-specific restrictions.</p>
+<p>The only mandatory Scheme library dependencies are R7RS-small and SRFI 180. SRFI 180 supplies a common JSON representation and error interface. Threading, futures, custom ports, sockets, dictionaries, and URI libraries are not required public dependencies. The WHATWG URL parser is used because URL resolution, serialization and origin comparison are integral to Fetch, and differ in important respects from the RFC 3986/3987 URI/IRI model. No existing SRFI is superseded.</p>
+
+<h2 id="specification">Specification</h2>
+<h3 id="conventions">1. Conventions and scope</h3>
+<p>Requirement terms such as <em>must</em>, <em>must not</em>, <em>should</em>, and <em>may</em> are used in their standards sense (<a href="#rfc2119">RFC 2119</a>, <a href="#rfc8174">RFC 8174</a>), including when written in lower case in this document. When an error is signaled, a non-continuable Scheme exception must be raised. An unspecified return value is not a specified false value. Brackets in procedure signatures denote optional arguments; they are not part of Scheme syntax.</p>
+<p>A conforming implementation provides the procedures and parameter objects listed in <a href="#exports">section 16</a>. The examples use the working R7RS library name <code>(net fetch)</code>. The final numbered SRFI library name will be determined with the editors. Procedures denoting predicates return Scheme booleans. Record types are disjoint; their internal representations are not specified. Equality other than the relationships explicitly specified here is not guaranteed. Implementations need not make the records printable or readable by <code>write</code> and <code>read</code>.</p>
+<p>The client supports the <code>http</code> and <code>https</code> schemes and at least HTTP/1.1. The HTTP protocol is governed by <a href="#rfc9110">RFC 9110</a> and, for HTTP/1.1, <a href="#rfc9112">RFC 9112</a>. URL processing uses the pinned <a href="#whatwg-url">WHATWG URL</a> algorithms. The request, redirect and body model draws on the pinned <a href="#whatwg-fetch">WHATWG Fetch</a> standard, with the explicit adaptations in this document. This document is normative for the Scheme API; referencing Fetch does not import its entire browser execution model.</p>
+<p>There are no CORS checks, browser origin permissions, service workers, referrer policies, navigation requests, cache modes, implicit cookie jars, or automatically stored authentication credentials. The application is responsible for deciding which hosts may be contacted. The interface is synchronous: a procedure may block while obtaining headers or performing I/O. Conforming implementations with concurrency facilities must allow independent requests to proceed concurrently without requiring a specific Scheme concurrency library.</p>
+<p>All mutable input strings, bytevectors, header lists and form entries that are stored in records are copied unless stated otherwise. Accessors returning mutable strings, bytevectors, lists or pairs must not expose mutable internal storage. Header records and ports are intentional exceptions where sharing is specified. Unless otherwise stated, mutating the same record concurrently or directly operating on a body port concurrently with an operation that consumes that same body is not supported; cancellation and operations on distinct cloned bodies have the stronger guarantees specified below.</p>
+
+<h3 id="urls">2. URLs and origins</h3>
+<p>A URL argument is a Scheme string. An implementation must apply the WHATWG URL parser without a base URL to an initial request string, and the serializer and origin algorithms of the same standard to the resulting URL record. A parser failure, a scheme other than HTTP(S), or a parsed URL containing a nonempty username or password must cause an error. Validation errors that do not constitute parser failure are not themselves grounds for rejection. In particular, RFC-style URI validation must not be substituted for this parser. Input must consist of Unicode scalar values; an implementation whose Scheme strings can contain non-scalar values signals an error for such input.</p>
+<p>URLs used for redirects are parsed with the current request URL as base. All parsed destinations are subject to the same scheme and credential restrictions. The origin is the WHATWG tuple origin (scheme, canonical host and effective port). Origin comparison must use these components, not string-prefix tests or DNS equivalence. The same parsed URL must determine the serialized metadata, connection host, port, origin comparison, and request target. No later transport parser may silently reinterpret its authority, path or query. Network failure remains possible for a syntactically valid URL, including a host or port that cannot be contacted.</p>
+<p><code>request-url</code> returns the WHATWG URL serialization, including any fragment. The network request excludes fragments. <code>response-url</code> returns the final URL serialization with its fragment excluded. An absent path in an HTTP(S) input is serialized as <code>/</code>. Explicit default ports are omitted. Percent-encoded path and query bytes must not be UTF-8 decoded before sending; the URL parser's own normalization is applied, including its treatment of encoded dot segments. The IDNA conversion required by the WHATWG host parser must be supported; a merely ASCII-only host parser is not sufficient. There is no requirement to expose a general URL-record API.</p>
+<table>
+  <thead><tr><th>Input URL</th><th>Request URL</th></tr></thead>
+  <tbody>
+    <tr><td><code>HTTPS://EXAMPLE.COM:443</code></td><td><code>https://example.com/</code></td></tr>
+    <tr><td><code>https://example.com/file%FF</code></td><td><code>https://example.com/file%FF</code></td></tr>
+    <tr><td><code>https://example.com/file%GG</code></td><td><code>https://example.com/file%GG</code></td></tr>
+    <tr><td><code>https://example.com/a/%2e%2e/b</code></td><td><code>https://example.com/b</code></td></tr>
+    <tr><td><code>https://faß.example/</code></td><td><code>https://xn--fa-hia.example/</code></td></tr>
+    <tr><td><code>http://127.1/</code></td><td><code>http://127.0.0.1/</code></td></tr>
+    <tr><td><code>https://example.com/#part</code></td><td><code>https://example.com/#part</code></td></tr>
+  </tbody>
+</table>
+<p>These are parsing examples, not promises that any given server will accept the resulting request. In particular, URL-parser acceptance is distinct from server acceptance of a request target. If a transport cannot represent a parsed target faithfully, it must signal a Fetch error rather than changing the destination.</p>
+
+<h3 id="headers">3. Headers</h3>
+<p>A headers object represents a collection of HTTP fields. Names are strings consisting of one or more HTTP token characters (RFC 9110, section 5.6.2), compared case-insensitively using ASCII case folding. Names are exposed in lower case. Values are strings representing field octets, with character codes from 0 to 255. Normalize leading and trailing SP and HTAB away, including on received headers. Obsolete HTTP line folding, if accepted, is unfolded according to HTTP before this normalization. A value must not contain NUL, CR, LF, DEL, or other C0 controls except HTAB. Non-Latin-1 characters are not silently converted to UTF-8. This API does not validate the field-specific grammar of all extension fields.</p>
+<p>Separate occurrences of the same name are retained in their occurrence order. No inter-name ordering is promised by this API. A field with an empty value is present. Multiple values must not be parsed or split on commas to reconstruct occurrences. HTTP semantics may require particular fields to be combined for transmission; this does not authorize combining non-combinable fields such as <code>Set-Cookie</code>.</p>
+<dl>
+  <dt><code>(make-headers [alist]) → headers</code></dt>
+  <dd><p>Creates a new mutable headers object. <var>alist</var> defaults to the empty list and is a proper list of pairs whose cars and cdrs are name and value strings, respectively. Each entry is processed as an append. Inputs are copied.</p></dd>
+  <dt><code>(headers? obj) → boolean</code></dt><dd><p>Returns true exactly for headers objects.</p></dd>
+  <dt><code>(headers-ref headers name) → string or #f</code></dt><dd><p>Returns the values associated with <var>name</var>, in occurrence order, joined by a comma followed by a space. Returns <code>#f</code> if absent. This is a convenience accessor, not a field-specific parser. Use <code>headers-values</code> for Set-Cookie and any field whose separate occurrences matter.</p></dd>
+  <dt><code>(headers-values headers name) → list</code></dt><dd><p>Returns a fresh list of the separate value strings, or the empty list if absent. It does not split a single comma-containing value.</p></dd>
+  <dt><code>(headers-contains? headers name) → boolean</code></dt><dd><p>Returns true exactly when at least one occurrence of <var>name</var> exists.</p></dd>
+  <dt><code>(headers-&gt;alist headers) → list</code></dt><dd><p>Returns a fresh association list of all individual occurrences with lower-case names. Multiple occurrences of a given name remain in their original relative order.</p></dd>
+  <dt><code>(headers-append! headers name value) → unspecified</code></dt><dd><p>Validates, normalizes and appends one occurrence.</p></dd>
+  <dt><code>(headers-set! headers name value) → unspecified</code></dt><dd><p>Validates and normalizes the input, replacing every occurrence of that name with one occurrence of the supplied value.</p></dd>
+  <dt><code>(headers-delete! headers name) → unspecified</code></dt><dd><p>Removes every occurrence. Deleting an absent name succeeds.</p></dd>
+</dl>
+<p>All name-taking procedures validate names, including lookup and deletion. Invalid input or mutation of an immutable headers object signals an error. Headers of received responses are immutable; independently created headers and request headers are mutable. Response headers include Set-Cookie fields without browser filtering. The transport-owned fields described in <a href="#transport">section 13</a> must not be supplied on an outgoing request.</p>
+<pre><code>(define h (make-headers '(("X-Tag" . "a") ("x-tag" . "b"))))
+(headers-ref h "X-TAG")       ; =&gt; "a, b"
+(headers-values h "x-tag")    ; =&gt; ("a" "b")
+(headers-contains? h "x-tag") ; =&gt; #t</code></pre>
+
+<h3 id="options">4. Request options and parameters</h3>
+<p>An options argument is a proper association list whose keys are the symbols in the table below and whose cdrs are the option values. This is a list of pairs, not a list of two-element lists. An absent options argument is equivalent to the empty list. An unknown key, repeated key, malformed association list, or invalid value signals an error. Options are independent of their ordering. No particular keyword-argument extension is required.</p>
+<table>
+  <thead><tr><th>Key</th><th>Value</th><th>Default for a new URL</th></tr></thead>
+  <tbody>
+    <tr><td><code>method</code></td><td>HTTP method string</td><td><code>"GET"</code></td></tr>
+    <tr><td><code>headers</code></td><td>Headers object or header association list</td><td>Empty headers</td></tr>
+    <tr><td><code>body</code></td><td><code>#f</code>, string, bytevector, form-data object, or open binary input port</td><td><code>#f</code></td></tr>
+    <tr><td><code>signal</code></td><td>Abort signal or <code>#f</code></td><td><code>#f</code></td></tr>
+    <tr><td><code>redirect</code></td><td>One of <code>follow</code>, <code>manual</code>, <code>error</code></td><td><code>(fetch-redirect-mode)</code></td></tr>
+    <tr><td><code>redirect-limit</code></td><td>Exact nonnegative integer</td><td><code>(fetch-redirect-limit)</code></td></tr>
+    <tr><td><code>max-response-bytes</code></td><td>Exact nonnegative integer or <code>#f</code></td><td><code>(fetch-max-response-bytes)</code></td></tr>
+  </tbody>
+</table>
+<p>The following identifiers denote R7RS-style parameter objects, not mere procedures returning configuration constants. Invalid new parameter values signal an error.</p>
+<dl>
+  <dt><code>fetch-redirect-mode</code></dt><dd><p>Defaults to the symbol <code>follow</code>; accepts the three redirect modes above.</p></dd>
+  <dt><code>fetch-redirect-limit</code></dt><dd><p>Defaults to 20; accepts exact nonnegative integers. Zero forbids following even one redirect.</p></dd>
+  <dt><code>fetch-max-response-bytes</code></dt><dd><p>Defaults to <code>#f</code>, meaning no limit imposed by this parameter. A nonnegative exact integer limits the bytes made available from the final response body after supported content-coding decoding; see <a href="#transport">section 13</a>.</p></dd>
+</dl>
+<p>A request stores explicitly supplied configuration options. Unspecified redirect and response-size options remain unspecified in the record, so that their parameter defaults are obtained when a fetch begins, not when a request is constructed. For <code>fetch</code> applied to a request, per-call options override explicit options of that request, which override the applicable parameter defaults. Configuration is captured once for the entire fetch, including redirects and subsequent body reads. No dynamic parameter inheritance rule for thread creation is imposed by this SRFI.</p>
+
+<h3 id="requests">5. Requests</h3>
+<dl>
+  <dt><code>(make-request url [options]) → request</code></dt>
+  <dd><p>Creates a request without performing network I/O. The URL, method, header and body inputs are validated. Its headers are a new mutable headers object, copied from any supplied headers. Its cancellation signal is the supplied signal or <code>#f</code>. Constructing a request does not abort or consume a caller's upload port. A request with an already aborted signal may be constructed; attempting to fetch it with that signal fails.</p></dd>
+  <dt><code>(request? obj) → boolean</code></dt><dd><p>Returns true exactly for request objects.</p></dd>
+  <dt><code>(request-url request) → string</code></dt><dd><p>Returns the canonical serialized URL as described in section 2.</p></dd>
+  <dt><code>(request-method request) → string</code></dt><dd><p>Returns the request's normalized method.</p></dd>
+  <dt><code>(request-headers request) → headers</code></dt><dd><p>Returns the request's own mutable headers object. Changes affect future fetches of this request, not fetches already started.</p></dd>
+  <dt><code>(request-signal request) → abort signal or #f</code></dt><dd><p>Returns the supplied signal or <code>#f</code>.</p></dd>
+  <dt><code>(request-body request) → binary input port or #f</code></dt><dd><p>Returns the body port, or <code>#f</code> for an absent body. Repeated calls return the same port.</p></dd>
+  <dt><code>(request-body-used? request) → boolean</code></dt><dd><p>Returns the body-use state described in section 8.</p></dd>
+  <dt><code>(request-clone request) → request</code></dt><dd><p>Creates an independent body branch and a new mutable headers object, with the same URL, method, signal and explicit configuration. A used or closed body causes a Fetch error. An absent body is cloned as absent.</p></dd>
+</dl>
+<p>Methods are nonempty ASCII token strings. The WHATWG method normalization algorithm is used: case-insensitive matches for DELETE, GET, HEAD, OPTIONS, POST, and PUT become upper case; other valid method names retain their supplied case. CONNECT, TRACE and TRACK are forbidden case-insensitively. A GET or HEAD request must have an absent body, even when the supplied body would contain zero bytes.</p>
+<p>The table below defines the initial body representation. The body is distinct from the transport framing. Inferred Content-Type is installed if absent, except for the stricter form-data rule.</p>
+<table>
+  <thead><tr><th>Input body</th><th>Body bytes</th><th>Content-Type inference</th><th>Redirect replay</th></tr></thead>
+  <tbody>
+    <tr><td><code>#f</code></td><td>Absent</td><td>None</td><td>Not applicable</td></tr>
+    <tr><td>String</td><td>UTF-8 encoding</td><td><code>text/plain;charset=UTF-8</code></td><td>Yes</td></tr>
+    <tr><td>Bytevector</td><td>Snapshot of bytes</td><td>None</td><td>Yes</td></tr>
+    <tr><td>Form-data object</td><td>Snapshot of multipart encoding</td><td>Generated type and boundary (required)</td><td>Yes</td></tr>
+    <tr><td>Open binary input port</td><td>Bytes read from its current position</td><td>None</td><td>No</td></tr>
+  </tbody>
+</table>
+<p>A port input is wrapped as a body port; the caller retains ownership of the original port. Bytes already made available by peeking must be included. The caller must not directly consume or alter the source port while a body derived from it is in use. Fetch, body readers and body clones must not close the original caller-owned port. Closing a body wrapper closes that branch of the body, not the original port. An arbitrary binary port is treated as non-replayable even if it happens to be seekable.</p>
+<p>A newly constructed form-data body must not be accompanied by an explicitly supplied Content-Type field. The library chooses a boundary, serializes the form, and sets its matching Content-Type. When replacing a request body with form data, the same rule applies to the effective headers, including inherited headers; an application may replace those headers to permit generation of a new Content-Type. Because request headers are mutable, the library must also check at send time that the generated multipart Content-Type has not been removed or changed while that encoded body is retained. This check applies to clones and header overrides as well. A caller wishing to supply its own multipart encoding and header may instead provide a bytevector or binary port.</p>
+
+<h3 id="fetch">6. Fetching and redirects</h3>
+<dl>
+  <dt><code>(fetch url-or-request [options]) → response</code></dt>
+  <dd><p>Performs an HTTP(S) request and returns its final response once its headers have been received. It does not wait for complete body consumption. It returns a response for all supported final HTTP status codes, including 4xx and 5xx. Failure to obtain a response signals an exception satisfying <code>fetch-error?</code>; a later body-transfer failure is signaled when that body is read.</p></dd>
+</dl>
+<p>With a URL input, the procedure acts as if it constructs a new request with the supplied options and then sends it. With a request input, the procedure takes a snapshot of the request's current metadata and applies any per-call options without modifying its URL, method, headers or stored options. An explicit headers option replaces, rather than merges with, the request's headers. An explicit body option replaces the original body, including when <code>#f</code> is supplied. If a body is inherited, its existing one-shot state is used; an inherited used body causes a Fetch error. The effective method, headers, body and signal are validated as a whole. Content-Type inference is applied when constructing a new effective body; existing headers still take precedence except for the form-data rule. An explicit signal option, including <code>#f</code>, replaces the request's signal for that fetch. The effective configuration is resolved as specified in section 4.</p>
+<p>The library checks for preexisting cancellation before commencing network activity or claiming an unused body. Once the fetch claims a body for transmission, that body is used even if the transfer fails. If an original body is replaced by a per-call body option, the original body is not claimed. A bodyless request may be sent repeatedly. Automatic redirect replay and any permitted transport retry are part of the same fetch, not additional uses of the caller's request object.</p>
+<p>Interim 1xx responses must not be returned as final responses; the client continues to the final response. Protocol switching (101) is not supported and signals a Fetch error. A successful response contains the received headers of the final response, with no browser filtering. Any intermediate response whose body is not exposed must have its transport resources released.</p>
+<h4 id="redirects">6.1 Redirect processing</h4>
+<p>A redirect status is 301, 302, 303, 307, or 308. For other statuses, return the response. For a redirect status:</p>
+<ol>
+  <li>In <code>manual</code> mode, return the actual response, with its status, headers and body, without following or resolving its Location.</li>
+  <li>In <code>error</code> mode, signal a Fetch error, even if Location is absent.</li>
+  <li>In <code>follow</code> mode, extract the single Location field as specified by WHATWG Fetch. If no Location is present, return the response. If more than one Location field is present, or extraction or parsing fails, signal a Fetch error. Resolve a valid reference against the current URL, applying WHATWG Fetch's fragment inheritance and the URL restrictions in section 2. An empty Location is a valid relative reference, not an absent field.</li>
+  <li>If the number of redirects already followed equals the effective redirect limit, signal a Fetch error. Otherwise increment the count.</li>
+  <li>If the current request has a non-replayable body and the status is not 303, signal a Fetch error. This check precedes any method rewrite.</li>
+  <li>For 301 or 302 with method POST, or 303 with a method other than GET or HEAD, replace the method with GET and discard the body. Remove the body-related fields specified by Fetch: Content-Encoding, Content-Language, Content-Location and Content-Type. Otherwise preserve the method and replay the body, if any.</li>
+  <li>If the destination origin differs from the current origin, remove Authorization, Cookie and Proxy-Authorization. Removed fields must not be restored during later redirects, even if the chain returns to a previous origin.</li>
+  <li>Release the intermediate response resources, check for cancellation, and perform the next request with the destination URL and the resulting method, headers and body.</li>
+</ol>
+<p>The effective signal, redirect limit and response-size policy do not change across the chain. The original request's metadata is not altered by method rewriting, header removal, or redirect resolution. Application-defined credential fields, such as <code>X-API-Key</code>, are not automatically detected or removed; applications with such credentials should use manual redirects or otherwise restrict destinations. Cross-origin stripping is not a general SSRF policy.</p>
+
+<h3 id="responses">7. Responses</h3>
+<p>A response is an object returned by a successful <code>fetch</code>, or constructed by <code>response-clone</code>. There is no public synthetic-response constructor in this proposal.</p>
+<dl>
+  <dt><code>(response? obj) → boolean</code></dt><dd><p>Returns true exactly for response objects.</p></dd>
+  <dt><code>(response-url response) → string</code></dt><dd><p>Returns the serialized URL of the request that produced this response, without its fragment.</p></dd>
+  <dt><code>(response-status response) → exact integer</code></dt><dd><p>Returns the final HTTP status code, an exact integer from 200 through 599 inclusive. Unrecognized codes within that range are not themselves network errors.</p></dd>
+  <dt><code>(response-status-text response) → string</code></dt><dd><p>Returns the received reason phrase if supplied by the protocol, or the empty string otherwise. A canonical English phrase is not synthesized for protocols that do not carry one. The phrase must not be used to determine success.</p></dd>
+  <dt><code>(response-ok? response) → boolean</code></dt><dd><p>Returns true exactly for status codes 200 through 299 inclusive.</p></dd>
+  <dt><code>(response-redirected? response) → boolean</code></dt><dd><p>Returns true if at least one redirect was followed to obtain this response. Returning a manual redirect is not itself following a redirect.</p></dd>
+  <dt><code>(response-headers response) → headers</code></dt><dd><p>Returns the immutable received headers object. Headers describing content codings and lengths reflect the received metadata, not synthesized decoded values. Trailers are not exposed through this accessor.</p></dd>
+  <dt><code>(response-body response) → binary input port or #f</code></dt><dd><p>Returns the body port, or <code>#f</code> for a response to HEAD or a response with status 204, 205 or 304. For other supported final responses, an empty body is represented by a binary input port that yields EOF, not by <code>#f</code>. The same port is returned on repeated calls.</p></dd>
+  <dt><code>(response-body-used? response) → boolean</code></dt><dd><p>Returns the body-use state described below.</p></dd>
+  <dt><code>(response-clone response) → response</code></dt><dd><p>Returns a new response preserving metadata and with an independent body branch. The immutable headers may be shared. A used or closed body causes a Fetch error.</p></dd>
+</dl>
+
+<h3 id="bodies">8. Body ports, consumption and cloning</h3>
+<p>A present request or response body has a binary input port and a one-shot use state. All consumers, including the network sender, share that state. An absent body has no port and is always unused. Merely obtaining the port or querying <code>u8-ready?</code> does not mark it used. A read or peek that attempts to obtain bytes, including an attempt that encounters EOF, marks the body used; a zero-length read that does not attempt to obtain data does not. Closing a body port marks it used. Starting a whole-body consumer or claiming a request body for transmission marks it used. Once true, the state never becomes false.</p>
+<p>Port operations must satisfy R7RS binary input port semantics, including non-consuming <code>peek-u8</code> and nonblocking <code>u8-ready?</code>. A successful peek does not advance the logical position. A used body may continue to be read directly until EOF, closure, or failure. It cannot be cloned, sent again, or consumed through a whole-body procedure. An attempt to do so signals a Fetch error without consuming additional data.</p>
+<p>After successful EOF the associated network resources must be released, but reads from the still-open branch continue to return EOF. Closing a body port releases its interest in the remaining data and discards unread data for that branch. Closing the last branch must release the source's remaining transport resources. Releasing resources does not require destroying a reusable pooled connection. Applications must consume or close response bodies they no longer need, rather than relying on garbage collection.</p>
+<p>Premature termination of a framed response, protocol failure, decoding failure, cancellation, or another transfer failure must be signaled rather than reported as successful EOF. A failing body read must release that branch's interest in the source. An error in a shared source must be observable by all branches that have not already completed or been closed. For a source failure other than cancellation, a branch may deliver bytes already buffered before signaling the failure; cancellation discards buffered bytes as described in section 11.</p>
+<p>Cloning is permitted only before the body branch has been used or closed. Cloning must not wait for the complete body, and must not consume it. Each branch represents the entire original body, even when one branch advances before the other. Branches can be read in either order or concurrently when the implementation provides threads. Closing one branch must not invalidate another. A clone of an unused branch that has accumulated buffered data must still begin at the same logical initial position. Implementations may buffer, spool to files, or use other mechanisms; no particular memory representation is required. A slow branch can retain arbitrarily large amounts of data, subject to resource limitations. Applications should close unused branches.</p>
+<h4 id="consumers">8.1 Whole-body procedures</h4>
+<dl>
+  <dt><code>(request-bytevector request) → bytevector</code><br><code>(response-bytevector response) → bytevector</code></dt>
+  <dd><p>Consumes the complete body into a fresh bytevector. An absent body yields an empty bytevector.</p></dd>
+  <dt><code>(request-text request) → string</code><br><code>(response-text response) → string</code></dt>
+  <dd><p>Consumes the complete body and decodes using the WHATWG Encoding UTF-8 decode algorithm, including removal of one initial UTF-8 BOM and replacement of malformed byte sequences. Content-Type and its charset do not select the encoding. An absent body yields the empty string.</p></dd>
+  <dt><code>(request-json request) → object</code><br><code>(response-json response) → object</code></dt>
+  <dd><p>Consumes and parses the body as specified in section 9.</p></dd>
+  <dt><code>(request-form-data request) → form-data</code><br><code>(response-form-data response) → form-data</code></dt>
+  <dd><p>Consumes and parses the body as specified in section 10.</p></dd>
+</dl>
+<p>For a present body, each procedure first claims an unused body and raises a Fetch error if that is impossible. It consumes the claimed branch and closes it on success or on any failure, including decoding and parsing failure. The underlying caller-owned upload port is never closed by these procedures. An absent body is treated as a zero-length byte sequence for each procedure. Body consumers do not examine response success status: an error response may have a useful body.</p>
+
+<h3 id="json">9. JSON</h3>
+<p>The JSON consumers decode bytes as in <code>response-text</code> and parse exactly one JSON value according to <a href="#rfc8259">RFC 8259</a> and <a href="#srfi180">SRFI 180</a>. The result uses SRFI 180's <code>json-read</code> representation: JSON null is the symbol <code>null</code>, booleans are Scheme booleans, strings are Scheme strings, numbers use the representation permitted by SRFI 180 and the implementation, arrays are vectors, and objects are association lists with symbol keys. This proposal additionally requires preserving object member order and repeated keys. It does not require JavaScript's binary64 numeric conversion or last-member-wins object representation.</p>
+<p>The complete input must contain a value followed by zero or more JSON whitespace characters and EOF. Empty input, another value, trailing non-whitespace, or otherwise invalid JSON signals a condition satisfying SRFI 180's <code>json-error?</code>. Implementations must respect the calling dynamic environment's <code>json-nesting-depth-limit</code> and <code>json-number-of-character-limit</code> for the JSON reader, including the same accounting for input consumed to obtain the value; any additional trailing whitespace validation is not charged to the value's character limit. Content-Type does not gate parsing. Transport failures are not converted into JSON errors.</p>
+<p>There is no implicit conversion of an arbitrary Scheme object into a JSON request body: it would be ambiguous with the other supported body types. Applications can use SRFI 180's <code>json-write</code> on an output string port and supply the string and an explicit JSON Content-Type.</p>
+<pre><code>(import (scheme base) (net fetch) (srfi 180))
+
+(define (json-string value)
+  (let ((out (open-output-string)))
+    (json-write value out)
+    (get-output-string out)))
+
+(define (send-json url value)
+  (fetch url
+    `((method . "POST")
+      (headers . (("content-type" . "application/json")))
+      (body . ,(json-string value)))))</code></pre>
+
+<h3 id="forms">10. Form data</h3>
+<p>A form-data object contains an ordered sequence of name/value entries. A name is a string and a value is either a string or a form-file object. Repeated names are allowed. Names are compared by <code>string=?</code>; comparison is case-sensitive. This is not a dictionary. A form-file is an immutable snapshot of bytes and associated filename and media type. No filesystem path is opened implicitly and no timestamps or separate Blob interface are provided.</p>
+<dl>
+  <dt><code>(make-form-data) → form-data</code></dt><dd><p>Returns an empty, mutable form-data object.</p></dd>
+  <dt><code>(form-data? obj) → boolean</code></dt><dd><p>Returns true exactly for form-data objects.</p></dd>
+  <dt><code>(form-data-append! form name value) → unspecified</code></dt><dd><p>Appends an entry, copying supplied strings.</p></dd>
+  <dt><code>(form-data-set! form name value) → unspecified</code></dt><dd><p>Replaces the first entry of that name and removes any later entries of the same name. If absent, appends an entry. Other entries retain their relative order.</p></dd>
+  <dt><code>(form-data-delete! form name) → unspecified</code></dt><dd><p>Removes every entry of the given name.</p></dd>
+  <dt><code>(form-data-ref form name) → string, form-file or #f</code></dt><dd><p>Returns the first value of that name, or <code>#f</code> if absent.</p></dd>
+  <dt><code>(form-data-values form name) → list</code></dt><dd><p>Returns a fresh list of all matching values in their entry order.</p></dd>
+  <dt><code>(form-data-&gt;alist form) → list</code></dt><dd><p>Returns a fresh list of name/value pairs in entry order, including repeated names.</p></dd>
+  <dt><code>(make-form-file filename bytevector [media-type]) → form-file</code></dt><dd><p>Creates a snapshot of the supplied bytes and metadata. Filename is a string, and media-type defaults to <code>"application/octet-stream"</code>. A supplied type must be a valid HTTP media type (RFC 9110, section 8.3) composed of ASCII printable characters. Invalid values signal an error.</p></dd>
+  <dt><code>(form-file? obj) → boolean</code></dt><dd><p>Returns true exactly for form-file objects.</p></dd>
+  <dt><code>(form-file-name file) → string</code></dt><dd><p>Returns the filename, not a pathname to be opened.</p></dd>
+  <dt><code>(form-file-type file) → string</code></dt><dd><p>Returns the media type.</p></dd>
+  <dt><code>(form-file-bytevector file) → bytevector</code></dt><dd><p>Returns a fresh copy of the file bytes.</p></dd>
+</dl>
+<p>Using a form-data object as an outgoing body serializes a snapshot of its entries using <a href="#rfc7578">RFC 7578</a> and the UTF-8 multipart/form-data encoding algorithm of the pinned <a href="#whatwg-html">HTML standard</a>. The generated boundary must not occur as a delimiter inside an entry's bytes. The implementation chooses the boundary and exposes the matching Content-Type; identical form entries need not produce byte-identical encodings across requests. Field names, filenames, and text values are encoded as specified by that algorithm, including line ending normalization where applicable. File contents are not recoded. The request constructor's stricter Content-Type rule prevents a mismatch between the encoded body and declared boundary.</p>
+<p><code>request-form-data</code> and <code>response-form-data</code> determine the effective media type using Fetch's MIME type extraction and the pinned MIME Sniffing specification. They support only the following media type essences:</p>
+<ul>
+  <li><code>application/x-www-form-urlencoded</code>: use the pinned <a href="#whatwg-url">WHATWG URL</a> form parser on the original byte sequence. Split on byte 0x26 (&amp;), skip empty sequences, and split each remaining sequence at the first byte 0x3D (=), using an empty value if that byte is absent. Replace byte 0x2B (+) with byte 0x20 (space) in each name and value, percent-decode each component, and only then apply UTF-8 decoding without BOM removal, replacing malformed UTF-8 sequences. Invalid percent escapes remain literal, as specified by URL. Preserve entry order, repeated names, and empty names and values. The result contains string entries. No separate URLSearchParams object is required.</li>
+  <li><code>multipart/form-data</code>: require a valid boundary and parse parts using RFC 7578. A part must have a form-data disposition with a name. A part with a filename parameter, including an empty filename, is a form-file; its bytes are preserved. Without a filename it is a string, decoded as UTF-8 with replacement of malformed sequences. A file part's media type is its valid supplied Content-Type or <code>text/plain</code> if absent, consistent with Fetch's receive-side default. Implementations must not treat a Content-Type name parameter alone as a filename. A closing boundary is required. Preserve order and repeated names.</li>
+</ul>
+<p>For received forms, text is decoded as UTF-8 irrespective of individual charset declarations; no legacy charset negotiation is required. Filename and name parameter decoding should interoperate with the prescribed outgoing HTML encoding, subject to RFC 7578. That encoding does not distinguish every literal percent sequence from the corresponding encoded character (notably <code>%22</code>, <code>%0D</code> and <code>%0A</code>). A lossless round trip of arbitrary names and filenames through multipart serialization is therefore not guaranteed. File contents themselves must be preserved byte for byte. Malformed multipart framing, missing required disposition parameters, unsupported form media types, and missing or invalid boundaries signal a Fetch error. The specification does not require streaming form parsing or streamed file parts; applications requiring that functionality may consume the original binary body port.</p>
+
+<h3 id="cancellation">11. Cancellation and timeouts</h3>
+<p>A controller owns a signal that changes at most once from not aborted to aborted. A signal may be shared by any number of fetches. Cancellation is independent of the threading or future interface used by the application. An aborted signal never becomes usable again. Cancellation notification and changes to the signal state must be safe across threads on implementations that support them.</p>
+<dl>
+  <dt><code>(make-abort-controller) → abort-controller</code></dt><dd><p>Creates a controller with a fresh, initially non-aborted signal.</p></dd>
+  <dt><code>(abort-controller? obj) → boolean</code></dt><dd><p>Returns true exactly for abort controllers.</p></dd>
+  <dt><code>(abort-controller-signal controller) → abort-signal</code></dt><dd><p>Returns the controller's signal. Repeated calls return the same signal.</p></dd>
+  <dt><code>(abort! controller) → unspecified</code></dt><dd><p>Transitions its signal to aborted, if not already aborted, with manual cancellation as its cause. Repeated calls are harmless. It initiates cancellation of all associated pending operations.</p></dd>
+  <dt><code>(abort-signal? obj) → boolean</code></dt><dd><p>Returns true exactly for abort signals.</p></dd>
+  <dt><code>(abort-signal-aborted? signal) → boolean</code></dt><dd><p>Returns true if the signal has been aborted. This procedure does not wait for cancellation of network resources to finish.</p></dd>
+  <dt><code>(abort-signal-timeout seconds) → abort-signal</code></dt><dd><p>Creates a signal that aborts with a timeout cause after the specified elapsed duration from creation. The duration is a finite, nonnegative real number of seconds; fractional seconds are permitted. Negative, infinite, NaN, complex non-real, and nonnumeric values signal an error. A monotonic elapsed-time clock is used, unaffected by civil clock changes. A zero duration returns an already-aborted timeout signal. Timing accuracy is subject to the implementation's clock and scheduling resolution; it must not deliberately expire before the deadline, and pending operations must be awakened promptly after it. The duration is not an idle timeout or a new timeout for each redirect.</p></dd>
+  <dt><code>(abort-signal-any signals) → abort-signal</code></dt><dd><p>Accepts a proper list of abort signals and creates a new signal. If any input is already aborted, the result is already aborted with the cause of the first aborted input in list order. Otherwise, the first input to abort determines the result's cause; genuinely simultaneous later aborts may be ordered by the implementation. The result never changes cause. Aborting the result through dependency propagation does not abort other input signals. An empty list produces a signal that never aborts. Duplicate input signals are permitted.</p></dd>
+</dl>
+<p>A fetch with an already aborted effective signal must raise an abort error without initiating a network request. Aborting during name resolution, connection establishment, TLS negotiation, upload, response-header wait, redirects or response-body reads must cause the relevant pending network operations to terminate promptly with an abort error. In particular, an implementation must not wait for an unresponsive peer to finish sending a body. It may abandon an underlying operation that cannot be immediately interrupted, provided the Scheme caller can proceed and the remaining resources are cleaned up when possible. The library is not required to interrupt an arbitrary blocked read on a caller-owned upload port; it must prevent further network progress on behalf of that fetch once cancellation is observed.</p>
+<p>The effective signal remains associated with the response and its clones until the body branches complete or close. An abort invalidates any outstanding unread body bytes, including buffered peeked bytes and bytes retained for lagging clones. The first attempt to read or consume an affected, unfinished and still-open branch after cancellation must signal an abort error; subsequent operations on a closed branch follow the closed-port and used-body rules. Cancellation does not retroactively invalidate data already returned, completed body consumers, or response metadata. A bodyless response that has already been returned remains usable. If normal completion or another failure has already become observable before the abort, the abort does not retroactively replace it. For a concurrent completion/abort race, an implementation may order the events consistently with these guarantees.</p>
+<p>Request clones share the original signal rather than allocating dependent signals. A signal supplied only as a fetch override governs that fetch and its response branches. The timeout cause propagates through <code>abort-signal-any</code>, so a timeout remains distinguishable from manual cancellation. There is no arbitrary user-supplied abort reason, event-listener API or separate Fetch timeout option.</p>
+
+<h3 id="errors">12. Exceptions</h3>
+<dl>
+  <dt><code>(fetch-error? obj) → boolean</code></dt><dd><p>Recognizes exceptions signaled for failures of Fetch operations, including connection and TLS errors, HTTP protocol failures, forbidden redirect following, unsupported protocol switching, failed body transfers, decoded-size limits, form decoding failures, and one-shot body misuse. It also recognizes abort and timeout errors.</p></dd>
+  <dt><code>(abort-error? obj) → boolean</code></dt><dd><p>Recognizes errors caused by cancellation through an effective abort signal, including timeouts.</p></dd>
+  <dt><code>(timeout-error? obj) → boolean</code></dt><dd><p>Recognizes abort errors whose cause is expiration of an <code>abort-signal-timeout</code> signal, including expiration propagated through a combined signal. Ordinary implementation-specific socket timeouts need not satisfy this predicate.</p></dd>
+</dl>
+<p>All three predicates accept arbitrary Scheme objects. A timeout error must satisfy all three predicates; a manual cancellation error must satisfy <code>abort-error?</code> and <code>fetch-error?</code>, but not <code>timeout-error?</code>. The concrete exception representation and diagnostic wording are implementation-dependent. A JSON decoding error must satisfy SRFI 180's <code>json-error?</code>; applications must not assume that it also satisfies <code>fetch-error?</code>. Invalid API arguments, unknown options, invalid construction-time URLs, and mutations of immutable records signal errors but are not required to satisfy <code>fetch-error?</code>. Closing an already closed port follows R7RS port semantics.</p>
+<p>HTTP status codes are not Fetch errors. An application chooses how to interpret them, possibly by inspecting the body. This separation enables portable exception handling without concealing HTTP error details.</p>
+<pre><code>(guard (e ((timeout-error? e) 'deadline)
+          ((abort-error? e) 'cancelled)
+          ((fetch-error? e) 'failed)
+          (else (raise e)))
+  (response-bytevector
+    (fetch "https://example.org/"
+      `((signal . ,(abort-signal-timeout 5))))))</code></pre>
+
+<h3 id="transport">13. HTTP transport and security</h3>
+<p>Implementations must support HTTP/1.1 and HTTPS. They may also support later HTTP protocol versions. They must verify HTTPS server identity, including the hostname and certificate trust chain, by default. The trust store, proxy settings, TLS version negotiation, client certificates, connection pooling and connection reuse are implementation concerns. This proposal provides no standardized option for disabling certificate verification. Network errors must not be silently converted into an empty successful response.</p>
+<p>The transport controls Host (or the corresponding authority pseudo-field), Content-Length and Transfer-Encoding. Explicit request fields with these names signal an error before transmission. Header names beginning with a colon are already invalid under the field-name syntax. A request port with unknown length may be uploaded using HTTP/1.1 chunked framing; the implementation must support such uploads without requiring their entire contents to be buffered. Connection-specific fields and proxy-specific fields must be handled in accordance with the selected HTTP protocol. Other fields, including Cookie and Authorization, can be supplied explicitly. Browser forbidden-header filtering is not applied. The transport must not use a request URL's fragment as part of the HTTP request target.</p>
+<p>If no Accept field is supplied, the transport uses <code>*/*</code>. If no Accept-Encoding field is supplied, it advertises supported codings; when Range is present and Accept-Encoding is absent, it requests identity encoding, following Fetch. The implementation must support decoding gzip and deflate (RFC 9110, section 8.4); it may support other codings. For a response whose complete content-coding sequence is supported, the body exposed to the application is decoded, in reverse application order, incrementally. A decoding failure is a body-transfer error. For a coding sequence not supported in its entirety, follow Fetch and expose the encoded bytes unchanged. An implementation must not silently expose a partially decoded coding sequence.</p>
+<p>The maximum response-byte limit applies to the final exposed body after any required decoding (or the unchanged bytes for an unsupported coding sequence), including direct reads and whole-body consumers. Intermediate redirects whose bodies are discarded do not count towards this limit. Each byte obtained from the shared response source counts once, not once per clone. Exactly the configured number of bytes is permitted; a body containing more must signal a Fetch error no later than an attempt to read beyond the limit, rather than report a successful EOF. A zero limit permits an empty body. The limit bounds exposed data, not the size of all internal allocations or buffers. Implementations may impose additional documented resource constraints and should decode with bounded intermediate buffering.</p>
+<p>Received headers retain original Content-Encoding and Content-Length metadata. Content-Length is not the decoded length when a content coding has been removed. Transfer framing, including chunk delimiters, is never part of the exposed bytes. Trailers must be handled safely according to the HTTP protocol but are not part of the initial response headers API. Connection failure and invalid framing must be detected according to HTTP semantics; a legitimately close-delimited response may end at connection closure. A valid HTTP/1.1 chunked response is supported, including chunk extensions and a complete trailer section. A transport may reject transfer-coding sequences that it does not support, but must not expose their transfer framing as body data. Valid repeated Content-Length values that describe the same length may be accepted; conflicting or otherwise invalid lengths must not be treated as an unspecified length. A response containing both Content-Length and Transfer-Encoding may be rejected in accordance with RFC 9112. If a valid repeated length is accepted, its framing interpretation must agree with that of the actual transport.</p>
+<p>Implementations may retry requests only in circumstances permitted by HTTP, and must not automatically replay a consumed non-replayable body or an unsafe request whose processing state is uncertain. They may apply documented transport timeouts, but adding a signal alone must not change unrelated timeout policy. Transport timeouts are Fetch errors; portable application deadlines use timeout signals. No particular default connection or read timeout is required by this proposal.</p>
+<p>The application must not interpret URL parsing as an authorization mechanism. Canonicalization can change host spelling, including numeric IP forms. Where untrusted input determines a destination, the application must establish its own destination policy. Automatic redirects must apply the protections in section 6, but this SRFI neither provides a DNS/IP access-control API nor guarantees prevention of DNS rebinding.</p>
+
+<h3 id="deviations">14. Differences from WHATWG Fetch</h3>
+<p>The following summarizes the intentional adaptations. The detailed requirements above govern if this table omits a detail.</p>
+<table>
+  <thead><tr><th>Area</th><th>This SRFI</th><th>Reason</th></tr></thead>
+  <tbody>
+    <tr><td>Execution and API</td><td>Synchronous procedures, records, association-list options, exceptions, parameter objects and binary input ports; no Promise or DOM dependencies.</td><td>Native Scheme composition and ownership.</td></tr>
+    <tr><td>URL context</td><td>Only absolute HTTP(S) initial URLs; no implicit document base; credentials rejected on every hop.</td><td>General-purpose client with no browser context.</td></tr>
+    <tr><td>Headers</td><td>Generic individual-value accessor and alist of occurrences; no CORS filtering; transport-owned framing fields rejected.</td><td>Inspectable HTTP fields and portable framing safety.</td></tr>
+    <tr><td>Redirects</td><td>Actual response in manual mode; configurable limit; additionally strip explicit Cookie and Proxy-Authorization across origins.</td><td>Server-side control and credential protection.</td></tr>
+    <tr><td>Request body</td><td>Binary ports, including streamed HTTP/1.1 uploads; no duplex option; caller retains source-port ownership.</td><td>Standard Scheme I/O and HTTP/1.1 streaming.</td></tr>
+    <tr><td>Body objects</td><td>Absent body represented by #f; peeking and closing count as use; no Blob, File API or ReadableStream-specific operations.</td><td>Ordinary ports with one-shot ownership.</td></tr>
+    <tr><td>Signals</td><td>Optional signal, shared by request clones; fixed exception classes by predicate; no listeners or arbitrary reasons; deadlines in seconds of elapsed time.</td><td>Predictable Scheme cancellation.</td></tr>
+    <tr><td>JSON</td><td>SRFI 180 representation, duplicate member preservation, JSON limits.</td><td>Interoperability with Scheme JSON consumers.</td></tr>
+    <tr><td>Forms</td><td>Simple bytevector file records, generated Content-Type enforced, no URLSearchParams type.</td><td>Small public API and reliable multipart framing.</td></tr>
+    <tr><td>Response construction</td><td>No synthetic Response constructor, static Response methods or protocol-switching response API.</td><td>Scope limited to HTTP client networking.</td></tr>
+    <tr><td>Transport policy</td><td>Required gzip/deflate decoding, configurable exposed-body size limit, no automatic caches, cookie store, authentication cache or browser policies.</td><td>Portable baseline without hidden browser state.</td></tr>
+  </tbody>
+</table>
+
+<h3 id="examples">15. Examples</h3>
+<h4>Reading a JSON response, including unsuccessful status handling</h4>
+<pre><code>(import (scheme base) (net fetch))
+
+(define (get-json url)
+  (let ((r (fetch url)))
+    (if (response-ok? r)
+        (response-json r)
+        (error "HTTP request failed"
+               (response-status r)
+               (response-text r)))))</code></pre>
+<h4>Downloading to a file without buffering the whole response</h4>
+<pre><code>(import (scheme base) (scheme file) (net fetch))
+
+(define (download url filename)
+  (let* ((r (fetch url))
+         (in (response-body r)))
+    (cond
+      ((not (response-ok? r))
+       (when in (close-port in))
+       (error "Download failed" (response-status r)))
+      (else
+       (dynamic-wind
+         (lambda () #f)
+         (lambda ()
+           (let ((out (open-binary-output-file filename)))
+             (dynamic-wind
+               (lambda () #f)
+               (lambda ()
+                 (when in
+                   (let loop ()
+                     (let ((chunk (read-bytevector 65536 in)))
+                       (unless (eof-object? chunk)
+                         (write-bytevector chunk out)
+                         (loop))))))
+               (lambda () (close-port out)))))
+         (lambda () (when in (close-port in))))))))</code></pre>
+<h4>Inspecting a redirect without following it</h4>
+<pre><code>(import (scheme base) (net fetch))
+
+(define (inspect-redirect url)
+  (let ((r (fetch url '((redirect . manual)))))
+    (let ((body (response-body r)))
+      (when body (close-port body)))
+    (list (response-status r)
+          (headers-ref (response-headers r) "location"))))</code></pre>
+<h4>Combining a deadline with cancellation</h4>
+<pre><code>(import (scheme base) (net fetch))
+
+(define controller (make-abort-controller))
+(define deadline
+  (abort-signal-any
+    (list (abort-controller-signal controller)
+          (abort-signal-timeout 10))))
+
+(define (load url)
+  (parameterize ((fetch-max-response-bytes 1048576))
+    (response-json
+      (fetch url `((signal . ,deadline))))))
+;; Another thread, if available, may call (abort! controller).</code></pre>
+<h4>Cloning and consuming independent bodies</h4>
+<pre><code>(import (scheme base) (net fetch))
+
+(define (read-both url)
+  (let* ((r (fetch url))
+         (copy (response-clone r)))
+    (dynamic-wind
+      (lambda () #f)
+      (lambda ()
+        (let* ((raw (response-text r))
+               (data (response-json copy)))
+          (values raw data)))
+      (lambda ()
+        (when (response-body r) (close-port (response-body r)))
+        (when (response-body copy) (close-port (response-body copy)))))))</code></pre>
+<h4>Uploading a multipart form</h4>
+<pre><code>(import (scheme base) (net fetch))
+
+(define (upload url bytes)
+  (let ((form (make-form-data)))
+    (form-data-append! form "name" "example")
+    (form-data-append! form "file"
+      (make-form-file "data.bin" bytes))
+    (fetch url `((method . "POST") (body . ,form)))))</code></pre>
+
+<h3 id="exports">16. Exported identifiers</h3>
+<pre><code>fetch make-request request? request-url request-method
+request-headers request-signal request-body request-body-used?
+request-clone request-bytevector request-text request-json
+request-form-data
+
+make-headers headers? headers-ref headers-values headers-contains?
+headers-&gt;alist headers-append! headers-set! headers-delete!
+
+response? response-url response-status response-status-text
+response-ok? response-redirected? response-headers response-body
+response-body-used? response-clone response-bytevector
+response-text response-json response-form-data
+
+make-abort-controller abort-controller? abort-controller-signal
+abort! abort-signal? abort-signal-aborted? abort-signal-timeout
+abort-signal-any abort-error? timeout-error? fetch-error?
+
+make-form-data form-data? form-data-append! form-data-set!
+form-data-delete! form-data-ref form-data-values form-data-&gt;alist
+make-form-file form-file? form-file-name form-file-type
+form-file-bytevector
+
+fetch-redirect-mode fetch-redirect-limit fetch-max-response-bytes</code></pre>
+<p>The SRFI 180 procedures and parameters are not re-exported by this library. Programs that use them directly import SRFI 180 separately.</p>
+
+<h2 id="implementation">Implementation</h2>
+<p>The sample implementation is the native <code>(net fetch)</code> library in <a href="https://github.com/vidjuheffex/ocotillo/releases/tag/v0.6.2">Ocotillo 0.6.2</a>, released under the MIT license. The source for this version is pinned to <a href="https://github.com/vidjuheffex/ocotillo/tree/a8a1e9e65e590d018bbfcb61619eec816a6d8668">commit <code>a8a1e9e65e590d018bbfcb61619eec816a6d8668</code></a>. It supplies all 64 identifiers in section 16. The specification, not the sample implementation, is normative.</p>
+<p>Ocotillo compiles Scheme to Python. The Scheme-facing library implements request and response records and option handling; the Python runtime supplies binary ports, transport framing, streaming content decoding, cloning, cancellation, and form handling. The implementation uses <code>pywhatwgurl</code> for URL processing, <code>idna</code> for international domain names, and <code>urllib3</code> for HTTP connections. These are implementation dependencies, not required Scheme libraries. Implementations in other Schemes may use entirely different mechanisms, provided the specified observable behavior is preserved.</p>
+<ul>
+  <li><a href="https://github.com/vidjuheffex/ocotillo/blob/a8a1e9e65e590d018bbfcb61619eec816a6d8668/ocotillo/net/net_fetch.sld">Scheme interface and records</a></li>
+  <li><a href="https://github.com/vidjuheffex/ocotillo/blob/a8a1e9e65e590d018bbfcb61619eec816a6d8668/ocotillo/runtime/fetch_runtime.py">Request execution and redirect handling</a>, <a href="https://github.com/vidjuheffex/ocotillo/blob/a8a1e9e65e590d018bbfcb61619eec816a6d8668/ocotillo/runtime/fetch_url.py">URL adapter</a>, and <a href="https://github.com/vidjuheffex/ocotillo/blob/a8a1e9e65e590d018bbfcb61619eec816a6d8668/ocotillo/runtime/fetch_http.py">HTTP framing and content decoding</a></li>
+  <li><a href="https://github.com/vidjuheffex/ocotillo/blob/a8a1e9e65e590d018bbfcb61619eec816a6d8668/ocotillo/runtime/fetch_body.py">Body ports and cloning</a>, <a href="https://github.com/vidjuheffex/ocotillo/blob/a8a1e9e65e590d018bbfcb61619eec816a6d8668/ocotillo/runtime/fetch_abort.py">Cancellation and deadlines</a>, and <a href="https://github.com/vidjuheffex/ocotillo/blob/a8a1e9e65e590d018bbfcb61619eec816a6d8668/ocotillo/runtime/fetch_form.py">Form processing</a></li>
+  <li><a href="https://github.com/vidjuheffex/ocotillo/blob/a8a1e9e65e590d018bbfcb61619eec816a6d8668/docs/fetch.md">User documentation</a> and <a href="https://github.com/vidjuheffex/ocotillo/blob/a8a1e9e65e590d018bbfcb61619eec816a6d8668/LICENSE">license</a></li>
+  <li><a href="https://github.com/vidjuheffex/ocotillo/archive/a8a1e9e65e590d018bbfcb61619eec816a6d8668.tar.gz">Source archive for the pinned implementation</a></li>
+</ul>
+<p>The native implementation is the sample for this proposal. Ocotillo's separate browser-hosted REPL adapter is constrained by browser networking, including buffering and restrictions on redirects, headers and live cancellation. That adapter is not represented as a conforming implementation of the server-side contract. The sample's multipart decoder interprets the ambiguous percent sequences described in section 10 as escapes; arbitrary names are not guaranteed to round-trip. There is not yet an independently tested implementation in another Scheme. Any additional variance identified during review will be documented and corrected against this specification.</p>
+
+<h2 id="tests">Conformance tests</h2>
+<p>The <a href="https://github.com/vidjuheffex/ocotillo/blob/a8a1e9e65e590d018bbfcb61619eec816a6d8668/tests/fetch_conformance.scm">standalone Scheme conformance program</a> uses R7RS-small, SRFI 180 and the proposed Fetch API. It imports no Ocotillo internals, Python modules, thread library, or testing SRFI. A separate <a href="https://github.com/vidjuheffex/ocotillo/blob/a8a1e9e65e590d018bbfcb61619eec816a6d8668/tests/fetch_fixture.py">loopback HTTP fixture service</a> supplies deterministic responses and requires no external network services. <a href="https://github.com/vidjuheffex/ocotillo/blob/a8a1e9e65e590d018bbfcb61619eec816a6d8668/tests/fetch-conformance.md">Instructions for running the suite</a> explain how to start the service and supply its origin to the Scheme program. To run it in another Scheme, adapt the library import and program runner as necessary.</p>
+<p>The sample also includes <a href="https://github.com/vidjuheffex/ocotillo/blob/a8a1e9e65e590d018bbfcb61619eec816a6d8668/tests/test_net_fetch.scm">integration tests</a> and <a href="https://github.com/vidjuheffex/ocotillo/blob/a8a1e9e65e590d018bbfcb61619eec816a6d8668/tests/test_fetch_transport.py">native transport tests</a> for concurrent operations, gated response bodies, cancellation, TLS certificate and hostname verification, malformed framing, resource ownership, and related implementation-specific concerns. Its <a href="https://github.com/vidjuheffex/ocotillo/blob/a8a1e9e65e590d018bbfcb61619eec816a6d8668/tests/test_fetch_url_wpt.py">URL conformance checks</a> use the <a href="https://github.com/vidjuheffex/ocotillo/tree/a8a1e9e65e590d018bbfcb61619eec816a6d8668/tests/wpt_url">included fixture data</a> from Web Platform Tests revision <a href="https://github.com/web-platform-tests/wpt/tree/db49fbe837e09ba20962e232f6cd5c5085e5cde3/url/resources"><code>db49fbe837e09ba20962e232f6cd5c5085e5cde3</code></a> (9 December 2026). The three selected URL-constructor and IDNA fixture files supply 3,749 applicable cases after the upstream empty-input exclusion. They do not constitute the entire URL or Fetch browser test suite.</p>
+<p>Validation of the released version is recorded in <a href="https://github.com/vidjuheffex/ocotillo/actions/runs/48929990989">the release commit's CI run</a>. The native tests passed on Python 3.12, 3.13 and 3.14; the installed-wheel and browser smoke tests also passed. On the Python 3.12 job, the standalone portable program reports 125 checks passed, the Python unittest discovery run reports 210 tests passed, and the dedicated Fetch/futures coverage run reports 1,354 statements and 432 branches with no misses. These are test and coverage results for the sample implementation, not proof of all normative requirements. The browser smoke result is a packaging and compatibility check, not a server-side conformance claim.</p>
+<p>Further portable tests are welcome, particularly for multi-hop redirect chains, simultaneous cancellation and completion, multipart parameter decoding, and independent implementations' port and exception behavior. A separate concurrency harness may supply implementation-specific synchronization without making that mechanism a dependency of the public API.</p>
+
+<h2 id="references">References</h2>
+<p>The normative references to WHATWG living standards identify specific revisions. This fixes the meaning of the algorithms used by this SRFI, so that implementations can reproduce the same semantics and test against a stable target. Later changes to those standards do not automatically amend this specification; any adoption of revised behavior requires an explicit revision or successor to this SRFI.</p>
+<h3>Normative</h3>
+<dl>
+  <dt id="r7rs">R7RS-small.</dt><dd><a href="https://small.r7rs.org/">Revised<sup>7</sup> Report on the Algorithmic Language Scheme</a> (2013).</dd>
+  <dt id="srfi180">SRFI 180.</dt><dd>Amirouche Boubekki, <a href="https://srfi.schemers.org/srfi-180/">JSON</a> (final, 2020; including published errata).</dd>
+  <dt id="whatwg-fetch">WHATWG Fetch.</dt><dd><a href="https://fetch.spec.whatwg.org/commit-snapshots/d6b1dec85d149401525a3b0f16fe1022a8733218/">Fetch Standard, 30 November 2026</a>, <a href="https://github.com/whatwg/fetch/commit/d6b1dec85d149401525a3b0f16fe1022a8733218">d6b1dec85d149401525a3b0f16fe1022a8733218</a>.</dd>
+  <dt id="whatwg-url">WHATWG URL.</dt><dd><a href="https://url.spec.whatwg.org/commit-snapshots/a08ef586d5425254f5555838ab91ef80445b5843/">URL Standard, 8 December 2026</a>, <a href="https://github.com/whatwg/url/commit/a08ef586d5425254f5555838ab91ef80445b5843">a08ef586d5425254f5555838ab91ef80445b5843</a>.</dd>
+  <dt id="whatwg-dom">WHATWG DOM.</dt><dd><a href="https://dom.spec.whatwg.org/commit-snapshots/c970de8d8f9a5353f00074271aced123fd1b5948/">DOM Standard, 8 December 2026</a>, <a href="https://github.com/whatwg/dom/commit/c970de8d8f9a5353f00074271aced123fd1b5948">c970de8d8f9a5353f00074271aced123fd1b5948</a>, for the cancellation model.</dd>
+  <dt id="whatwg-encoding">WHATWG Encoding.</dt><dd><a href="https://encoding.spec.whatwg.org/commit-snapshots/45c90d7e46727d282aaf7794fbae60973831749b/">Encoding Standard, 10 December 2026</a>, <a href="https://github.com/whatwg/encoding/commit/45c90d7e46727d282aaf7794fbae60973831749b">45c90d7e46727d282aaf7794fbae60973831749b</a>, for UTF-8 decoding.</dd>
+  <dt id="whatwg-html">WHATWG HTML.</dt><dd><a href="https://github.com/whatwg/html/blob/4f905349a47c1cd715ace7c796100522c80d8f4a/source">HTML Standard source, 10 December 2026</a>, revision 4f905349a47c1cd715ace7c796100522c80d8f4a, for multipart encoding only.</dd>
+  <dt id="whatwg-mime">WHATWG MIME Sniffing.</dt><dd><a href="https://mimesniff.spec.whatwg.org/commit-snapshots/8c02bf111d8b03c62bfae5ac7f5dec5748ed0b58/">MIME Sniffing Standard, 2 December 2026</a>, <a href="https://github.com/whatwg/mimesniff/commit/8c02bf111d8b03c62bfae5ac7f5dec5748ed0b58">8c02bf111d8b03c62bfae5ac7f5dec5748ed0b58</a>, for MIME type processing.</dd>
+  <dt id="rfc9110">RFC 9110.</dt><dd><a href="https://www.rfc-editor.org/rfc/rfc9110">HTTP Semantics</a> (2022).</dd>
+  <dt id="rfc9112">RFC 9112.</dt><dd><a href="https://www.rfc-editor.org/rfc/rfc9112">HTTP/1.1</a> (2022).</dd>
+  <dt id="rfc7578">RFC 7578.</dt><dd><a href="https://www.rfc-editor.org/rfc/rfc7578">Returning Values from Forms: multipart/form-data</a> (2015).</dd>
+  <dt id="rfc8259">RFC 8259.</dt><dd><a href="https://www.rfc-editor.org/rfc/rfc8259">The JavaScript Object Notation (JSON) Data Interchange Format</a> (2017).</dd>
+  <dt id="rfc2119">RFC 2119.</dt><dd><a href="https://www.rfc-editor.org/rfc/rfc2119">Key words for use in RFCs to Indicate Requirement Levels</a> (1997).</dd>
+  <dt id="rfc8174">RFC 8174.</dt><dd><a href="https://www.rfc-editor.org/rfc/rfc8174">Ambiguity of Uppercase vs Lowercase in RFC 2119 Key Words</a> (2017).</dd>
+</dl>
+<h3>Informative</h3>
+<ul>
+  <li><a href="https://srfi.schemers.org/srfi-275/">SRFI 275: URIs, IRIs, and basic paths</a>.</li>
+  <li><a href="https://srfi.schemers.org/srfi-18/">SRFI 18: Multithreading support</a> (optional composition).</li>
+  <li><a href="https://srfi.schemers.org/srfi-64/">SRFI 64: A Scheme API for test suites</a> (optional test harness).</li>
+  <li><a href="https://www.rfc-editor.org/rfc/rfc3986">RFC 3986: Uniform Resource Identifier (URI): Generic Syntax</a>.</li>
+  <li><a href="https://www.rfc-editor.org/rfc/rfc3987">RFC 3987: Internationalized Resource Identifiers (IRIs)</a>.</li>
+  <li><a href="https://www.gnu.org/software/guile/manual/html_node/Web-Client.html">Guile web client</a>.</li>
+  <li><a href="https://practical-scheme.net/gauche/man/gauche-refe/HTTP-client.html">Gauche HTTP client</a>.</li>
+  <li><a href="https://wiki.call-cc.org/eggref/5/http-client">CHICKEN http-client</a>.</li>
+  <li><a href="https://github.com/mighty-gerbils/gerbil">Gerbil requests</a>.</li>
+  <li><a href="https://docs.racket-lang.org/http-easy/">Racket http-easy</a>.</li>
+  <li><a href="https://github.com/ashinn/chibi-scheme/blob/master/lib/chibi/net/http.sld">Chibi HTTP library</a>.</li>
+  <li>John Cowan, <a href="https://github.com/johnwcowan/r7rs-work/blob/master/HttpRequest.md">HTTP request proposal</a>.</li>
+  <li><a href="https://github.com/node-fetch/node-fetch">node-fetch</a> and its <a href="https://github.com/node-fetch/node-fetch/blob/main/docs/v3-LIMITS.md">limitations and deviations</a>.</li>
+  <li><a href="https://github.com/nodejs/undici">Undici</a>.</li>
+  <li><a href="https://github.com/web-platform-tests/wpt/tree/db49fbe837e09ba20962e232f6cd5c5085e5cde3/url">Web Platform Tests: URL (pinned test revision)</a> and <a href="https://github.com/web-platform-tests/wpt/tree/master/fetch">Fetch</a>.</li>
+</ul>
+
+<h2 id="acknowledgements">Acknowledgements</h2>
+<p>This proposal draws on the work of the authors and contributors to the WHATWG Fetch, URL, DOM, Encoding, HTML and MIME Sniffing standards, the HTTP specifications, SRFI 180, and the Scheme HTTP clients and proposals cited above. Further acknowledgements may be added following review.</p>
+
+<h2 id="copyright">Copyright</h2>
+<p>© 2026 Julián Herrera.</p>
+<p>Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:</p>
+<p>The above copyright notice and this permission notice (including the next paragraph) shall be included in all copies or substantial portions of the Software.</p>
+<p>THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.</p>
+</body>
+</html>
