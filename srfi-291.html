@@ -15,7 +15,13 @@ SPDX-License-Identifier: MIT
 <p>by Julián Herrera</p>
 
 <h2 id="status">Status</h2>
-<p>For editor's use only.</p>
+
+    <p>This SRFI is currently in <em>draft</em> status.  Here is <a href="https://srfi.schemers.org/srfi-process.html">an explanation</a> of each status that a SRFI can hold.  To provide input on this SRFI, please send email to <code><a href="mailto:srfi+minus+291+at+srfi+dotschemers+dot+org">srfi-291@<span class="antispam">nospam</span>srfi.schemers.org</a></code>.  To subscribe to the list, follow <a href="https://srfi.schemers.org/srfi-list-subscribe.html">these instructions</a>.  You can access previous messages via the mailing list <a href="https://srfi-email.schemers.org/srfi-291/">archive</a>.</p>
+    <ul>
+      <li>Received: 2026-12-11</li>
+      <li>60-day deadline: 2027-02-12</li>
+      <li>Draft #1 published: 2026-12-14</li>
+    </ul>
 
 <h2 id="abstract">Abstract</h2>
 <p>This SRFI specifies a synchronous HTTP client interface for Scheme based on the WHATWG Fetch and URL standards. Requests and responses have inspectable metadata and one-shot bodies represented by binary input ports. The interface supports streamed uploads and downloads, body cloning, headers, redirects, JSON in the representation of SRFI 180, multipart form data, cancellation, and deadlines. It is designed for general-purpose Scheme applications rather than browser security contexts. HTTP error statuses are ordinary responses, whereas failures to obtain or consume a response are exceptions. Calls compose with existing Scheme concurrency facilities without requiring a particular thread, future, socket, or event-loop API.</p>
