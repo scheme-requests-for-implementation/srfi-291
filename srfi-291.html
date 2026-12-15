@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>SRFI proposal: Fetch-style HTTP client</title>
+  <title>SRFI 291: Fetch-style HTTP client</title>
   <link rel="stylesheet" href="https://srfi.schemers.org/srfi.css">
   <!-- SPDX-FileCopyrightText: 2026 Julián Herrera
        SPDX-License-Identifier: MIT -->
@@ -11,7 +11,6 @@
 <body>
 <h1>Fetch-style HTTP client</h1>
 <p>by Julián Herrera</p>
-<p><em>Author's proposed draft 0.3 — 11 December 2026. Author review copy. Not submitted; no SRFI number has been assigned.</em></p>
 
 <h2 id="status">Status</h2>
 <p>For editor's use only.</p>
@@ -51,7 +50,7 @@
 </ul>
 
 <h2 id="issues">Issues</h2>
-<p>The working library name is <code>(net fetch)</code>; the editors will assign a numbered SRFI library name. The sample implementation and automated tests are available. Review is particularly welcome on the portability of the WHATWG URL model, the mandatory streaming and cancellation guarantees, and interoperability of multipart field-name and filename decoding. The specification below defines a concrete API for discussion; it does not require the public APIs or internal representations of the sample implementation.</p>
+<p>The sample implementation and automated tests are available. Review is particularly welcome on the portability of the WHATWG URL model, the mandatory streaming and cancellation guarantees, and interoperability of multipart field-name and filename decoding. The specification below defines a concrete API for discussion; it does not require the public APIs or internal representations of the sample implementation.</p>
 
 <h2 id="rationale">Rationale</h2>
 <p>HTTP is a fundamental application protocol, but Scheme applications cannot presently rely on a common high-level HTTP client interface across implementations. Existing clients differ in argument conventions, representations of responses, how bodies are streamed, when errors are raised, and how redirects and cancellation are handled. Code written against a particular client's connection or port extensions is often difficult to reuse elsewhere.</p>
@@ -63,7 +62,7 @@
 <h2 id="specification">Specification</h2>
 <h3 id="conventions">1. Conventions and scope</h3>
 <p>Requirement terms such as <em>must</em>, <em>must not</em>, <em>should</em>, and <em>may</em> are used in their standards sense (<a href="#rfc2119">RFC 2119</a>, <a href="#rfc8174">RFC 8174</a>), including when written in lower case in this document. When an error is signaled, a non-continuable Scheme exception must be raised. An unspecified return value is not a specified false value. Brackets in procedure signatures denote optional arguments; they are not part of Scheme syntax.</p>
-<p>A conforming implementation provides the procedures and parameter objects listed in <a href="#exports">section 16</a>. The examples use the working R7RS library name <code>(net fetch)</code>. The final numbered SRFI library name will be determined with the editors. Procedures denoting predicates return Scheme booleans. Record types are disjoint; their internal representations are not specified. Equality other than the relationships explicitly specified here is not guaranteed. Implementations need not make the records printable or readable by <code>write</code> and <code>read</code>.</p>
+<p>A conforming implementation provides the procedures and parameter objects listed in <a href="#exports">section 16</a>. The examples use the working R7RS library name <code>(srfi 291)</code>. The final numbered SRFI library name will be determined with the editors. Procedures denoting predicates return Scheme booleans. Record types are disjoint; their internal representations are not specified. Equality other than the relationships explicitly specified here is not guaranteed. Implementations need not make the records printable or readable by <code>write</code> and <code>read</code>.</p>
 <p>The client supports the <code>http</code> and <code>https</code> schemes and at least HTTP/1.1. The HTTP protocol is governed by <a href="#rfc9110">RFC 9110</a> and, for HTTP/1.1, <a href="#rfc9112">RFC 9112</a>. URL processing uses the pinned <a href="#whatwg-url">WHATWG URL</a> algorithms. The request, redirect and body model draws on the pinned <a href="#whatwg-fetch">WHATWG Fetch</a> standard, with the explicit adaptations in this document. This document is normative for the Scheme API; referencing Fetch does not import its entire browser execution model.</p>
 <p>There are no CORS checks, browser origin permissions, service workers, referrer policies, navigation requests, cache modes, implicit cookie jars, or automatically stored authentication credentials. The application is responsible for deciding which hosts may be contacted. The interface is synchronous: a procedure may block while obtaining headers or performing I/O. Conforming implementations with concurrency facilities must allow independent requests to proceed concurrently without requiring a specific Scheme concurrency library.</p>
 <p>All mutable input strings, bytevectors, header lists and form entries that are stored in records are copied unless stated otherwise. Accessors returning mutable strings, bytevectors, lists or pairs must not expose mutable internal storage. Header records and ports are intentional exceptions where sharing is specified. Unless otherwise stated, mutating the same record concurrently or directly operating on a body port concurrently with an operation that consumes that same body is not supported; cancellation and operations on distinct cloned bodies have the stronger guarantees specified below.</p>
@@ -217,7 +216,7 @@
 <p>The JSON consumers decode bytes as in <code>response-text</code> and parse exactly one JSON value according to <a href="#rfc8259">RFC 8259</a> and <a href="#srfi180">SRFI 180</a>. The result uses SRFI 180's <code>json-read</code> representation: JSON null is the symbol <code>null</code>, booleans are Scheme booleans, strings are Scheme strings, numbers use the representation permitted by SRFI 180 and the implementation, arrays are vectors, and objects are association lists with symbol keys. This proposal additionally requires preserving object member order and repeated keys. It does not require JavaScript's binary64 numeric conversion or last-member-wins object representation.</p>
 <p>The complete input must contain a value followed by zero or more JSON whitespace characters and EOF. Empty input, another value, trailing non-whitespace, or otherwise invalid JSON signals a condition satisfying SRFI 180's <code>json-error?</code>. Implementations must respect the calling dynamic environment's <code>json-nesting-depth-limit</code> and <code>json-number-of-character-limit</code> for the JSON reader, including the same accounting for input consumed to obtain the value; any additional trailing whitespace validation is not charged to the value's character limit. Content-Type does not gate parsing. Transport failures are not converted into JSON errors.</p>
 <p>There is no implicit conversion of an arbitrary Scheme object into a JSON request body: it would be ambiguous with the other supported body types. Applications can use SRFI 180's <code>json-write</code> on an output string port and supply the string and an explicit JSON Content-Type.</p>
-<pre><code>(import (scheme base) (net fetch) (srfi 180))
+<pre><code>(import (scheme base) (srfi 291) (srfi 180))
 
 (define (json-string value)
   (let ((out (open-output-string)))
@@ -317,7 +316,7 @@
 
 <h3 id="examples">15. Examples</h3>
 <h4>Reading a JSON response, including unsuccessful status handling</h4>
-<pre><code>(import (scheme base) (net fetch))
+<pre><code>(import (scheme base) (srfi 291))
 
 (define (get-json url)
   (let ((r (fetch url)))
@@ -327,7 +326,7 @@
                (response-status r)
                (response-text r)))))</code></pre>
 <h4>Downloading to a file without buffering the whole response</h4>
-<pre><code>(import (scheme base) (scheme file) (net fetch))
+<pre><code>(import (scheme base) (scheme file) (srfi 291))
 
 (define (download url filename)
   (let* ((r (fetch url))
@@ -353,7 +352,7 @@
                (lambda () (close-port out)))))
          (lambda () (when in (close-port in))))))))</code></pre>
 <h4>Inspecting a redirect without following it</h4>
-<pre><code>(import (scheme base) (net fetch))
+<pre><code>(import (scheme base) (srfi 291))
 
 (define (inspect-redirect url)
   (let ((r (fetch url '((redirect . manual)))))
@@ -362,7 +361,7 @@
     (list (response-status r)
           (headers-ref (response-headers r) "location"))))</code></pre>
 <h4>Combining a deadline with cancellation</h4>
-<pre><code>(import (scheme base) (net fetch))
+<pre><code>(import (scheme base) (srfi 291))
 
 (define controller (make-abort-controller))
 (define deadline
@@ -376,7 +375,7 @@
       (fetch url `((signal . ,deadline))))))
 ;; Another thread, if available, may call (abort! controller).</code></pre>
 <h4>Cloning and consuming independent bodies</h4>
-<pre><code>(import (scheme base) (net fetch))
+<pre><code>(import (scheme base) (srfi 291))
 
 (define (read-both url)
   (let* ((r (fetch url))
@@ -391,7 +390,7 @@
         (when (response-body r) (close-port (response-body r)))
         (when (response-body copy) (close-port (response-body copy)))))))</code></pre>
 <h4>Uploading a multipart form</h4>
-<pre><code>(import (scheme base) (net fetch))
+<pre><code>(import (scheme base) (srfi 291))
 
 (define (upload url bytes)
   (let ((form (make-form-data)))
