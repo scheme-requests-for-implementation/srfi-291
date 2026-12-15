@@ -20,33 +20,59 @@ SPDX-License-Identifier: MIT
 <h2 id="abstract">Abstract</h2>
 <p>This SRFI specifies a synchronous HTTP client interface for Scheme based on the WHATWG Fetch and URL standards. Requests and responses have inspectable metadata and one-shot bodies represented by binary input ports. The interface supports streamed uploads and downloads, body cloning, headers, redirects, JSON in the representation of SRFI 180, multipart form data, cancellation, and deadlines. It is designed for general-purpose Scheme applications rather than browser security contexts. HTTP error statuses are ordinary responses, whereas failures to obtain or consume a response are exceptions. Calls compose with existing Scheme concurrency facilities without requiring a particular thread, future, socket, or event-loop API.</p>
 
-<h2 id="contents">Table of contents</h2>
+<h2 id="toc">Table of contents</h2>
 <ul>
-  <li><a href="#issues">Issues</a></li>
   <li><a href="#rationale">Rationale</a></li>
-  <li><a href="#specification">Specification</a>
-    <ol>
-      <li><a href="#conventions">Conventions and scope</a></li>
-      <li><a href="#urls">URLs and origins</a></li>
-      <li><a href="#headers">Headers</a></li>
-      <li><a href="#options">Request options and parameters</a></li>
-      <li><a href="#requests">Requests</a></li>
-      <li><a href="#fetch">Fetching and redirects</a></li>
-      <li><a href="#responses">Responses</a></li>
-      <li><a href="#bodies">Body ports, consumption and cloning</a></li>
-      <li><a href="#json">JSON</a></li>
-      <li><a href="#forms">Form data</a></li>
-      <li><a href="#cancellation">Cancellation and timeouts</a></li>
-      <li><a href="#errors">Exceptions</a></li>
-      <li><a href="#transport">HTTP transport and security</a></li>
-      <li><a href="#deviations">Differences from WHATWG Fetch</a></li>
-      <li><a href="#examples">Examples</a></li>
-      <li><a href="#exports">Exported identifiers</a></li>
-    </ol>
+  <li>
+    <a href="#specification">Specification</a>
+    <ul>
+      <li><a href="#conventions">1. Conventions and scope</a></li>
+      <li><a href="#urls">2. URLs and origins</a></li>
+      <li><a href="#headers">3. Headers</a></li>
+      <li><a href="#options">4. Request options and parameters</a></li>
+      <li><a href="#requests">5. Requests</a></li>
+      <li>
+        <a href="#fetch">6. Fetching and redirects</a>
+        <ul>
+          <li><a href="#redirects">6.1 Redirect processing</a></li>
+        </ul>
+      </li>
+      <li><a href="#responses">7. Responses</a></li>
+      <li>
+        <a href="#bodies">8. Body ports, consumption and cloning</a>
+        <ul>
+          <li><a href="#consumers">8.1 Whole-body procedures</a></li>
+        </ul>
+      </li>
+      <li><a href="#json">9. JSON</a></li>
+      <li><a href="#forms">10. Form data</a></li>
+      <li><a href="#cancellation">11. Cancellation and timeouts</a></li>
+      <li><a href="#errors">12. Exceptions</a></li>
+      <li><a href="#transport">13. HTTP transport and security</a></li>
+      <li><a href="#deviations">14. Differences from WHATWG Fetch</a></li>
+      <li>
+        <a href="#examples">15. Examples</a>
+        <ul>
+          <li><a href="#reading-a-json-response-including-unsuccessful-status-handling">Reading a JSON response, including unsuccessful status handling</a></li>
+          <li><a href="#downloading-to-a-file-without-buffering-the-whole-response">Downloading to a file without buffering the whole response</a></li>
+          <li><a href="#inspecting-a-redirect-without-following-it">Inspecting a redirect without following it</a></li>
+          <li><a href="#combining-a-deadline-with-cancellation">Combining a deadline with cancellation</a></li>
+          <li><a href="#cloning-and-consuming-independent-bodies">Cloning and consuming independent bodies</a></li>
+          <li><a href="#uploading-a-multipart-form">Uploading a multipart form</a></li>
+        </ul>
+      </li>
+      <li><a href="#exports">16. Exported identifiers</a></li>
+    </ul>
   </li>
   <li><a href="#implementation">Implementation</a></li>
   <li><a href="#tests">Conformance tests</a></li>
-  <li><a href="#references">References</a></li>
+  <li>
+    <a href="#references">References</a>
+    <ul>
+      <li><a href="#normative">Normative</a></li>
+      <li><a href="#informative">Informative</a></li>
+    </ul>
+  </li>
   <li><a href="#acknowledgements">Acknowledgements</a></li>
   <li><a href="#copyright">Copyright</a></li>
 </ul>
@@ -317,7 +343,7 @@ SPDX-License-Identifier: MIT
 </table>
 
 <h3 id="examples">15. Examples</h3>
-<h4>Reading a JSON response, including unsuccessful status handling</h4>
+<h4 id="reading-a-json-response-including-unsuccessful-status-handling">Reading a JSON response, including unsuccessful status handling</h4>
 <pre><code>(import (scheme base) (srfi 291))
 
 (define (get-json url)
@@ -327,7 +353,7 @@ SPDX-License-Identifier: MIT
         (error "HTTP request failed"
                (response-status r)
                (response-text r)))))</code></pre>
-<h4>Downloading to a file without buffering the whole response</h4>
+<h4 id="downloading-to-a-file-without-buffering-the-whole-response">Downloading to a file without buffering the whole response</h4>
 <pre><code>(import (scheme base) (scheme file) (srfi 291))
 
 (define (download url filename)
@@ -353,7 +379,7 @@ SPDX-License-Identifier: MIT
                          (loop))))))
                (lambda () (close-port out)))))
          (lambda () (when in (close-port in))))))))</code></pre>
-<h4>Inspecting a redirect without following it</h4>
+<h4 id="inspecting-a-redirect-without-following-it">Inspecting a redirect without following it</h4>
 <pre><code>(import (scheme base) (srfi 291))
 
 (define (inspect-redirect url)
@@ -362,7 +388,7 @@ SPDX-License-Identifier: MIT
       (when body (close-port body)))
     (list (response-status r)
           (headers-ref (response-headers r) "location"))))</code></pre>
-<h4>Combining a deadline with cancellation</h4>
+<h4 id="combining-a-deadline-with-cancellation">Combining a deadline with cancellation</h4>
 <pre><code>(import (scheme base) (srfi 291))
 
 (define controller (make-abort-controller))
@@ -376,7 +402,7 @@ SPDX-License-Identifier: MIT
     (response-json
       (fetch url `((signal . ,deadline))))))
 ;; Another thread, if available, may call (abort! controller).</code></pre>
-<h4>Cloning and consuming independent bodies</h4>
+<h4 id="cloning-and-consuming-independent-bodies">Cloning and consuming independent bodies</h4>
 <pre><code>(import (scheme base) (srfi 291))
 
 (define (read-both url)
@@ -391,7 +417,7 @@ SPDX-License-Identifier: MIT
       (lambda ()
         (when (response-body r) (close-port (response-body r)))
         (when (response-body copy) (close-port (response-body copy)))))))</code></pre>
-<h4>Uploading a multipart form</h4>
+<h4 id="uploading-a-multipart-form">Uploading a multipart form</h4>
 <pre><code>(import (scheme base) (srfi 291))
 
 (define (upload url bytes)
@@ -447,7 +473,7 @@ fetch-redirect-mode fetch-redirect-limit fetch-max-response-bytes</code></pre>
 
 <h2 id="references">References</h2>
 <p>The normative references to WHATWG living standards identify specific revisions. This fixes the meaning of the algorithms used by this SRFI, so that implementations can reproduce the same semantics and test against a stable target. Later changes to those standards do not automatically amend this specification; any adoption of revised behavior requires an explicit revision or successor to this SRFI.</p>
-<h3>Normative</h3>
+<h3 id="normative">Normative</h3>
 <dl>
   <dt id="r7rs">R7RS-small.</dt><dd><a href="https://small.r7rs.org/">Revised<sup>7</sup> Report on the Algorithmic Language Scheme</a> (2013).</dd>
   <dt id="srfi180">SRFI 180.</dt><dd>Amirouche Boubekki, <a href="https://srfi.schemers.org/srfi-180/">JSON</a> (final, 2020; including published errata).</dd>
@@ -464,7 +490,7 @@ fetch-redirect-mode fetch-redirect-limit fetch-max-response-bytes</code></pre>
   <dt id="rfc2119">RFC 2119.</dt><dd><a href="https://www.rfc-editor.org/rfc/rfc2119">Key words for use in RFCs to Indicate Requirement Levels</a> (1997).</dd>
   <dt id="rfc8174">RFC 8174.</dt><dd><a href="https://www.rfc-editor.org/rfc/rfc8174">Ambiguity of Uppercase vs Lowercase in RFC 2119 Key Words</a> (2017).</dd>
 </dl>
-<h3>Informative</h3>
+<h3 id="informative">Informative</h3>
 <ul>
   <li><a href="https://srfi.schemers.org/srfi-275/">SRFI 275: URIs, IRIs, and basic paths</a>.</li>
   <li><a href="https://srfi.schemers.org/srfi-18/">SRFI 18: Multithreading support</a> (optional composition).</li>
