@@ -12,7 +12,7 @@ keywords: [[https://srfi.schemers.org/?keywords=operating-system][Operating Syst
 This repository hosts [[https://srfi.schemers.org/srfi-291/][SRFI 291]]: Fetch-style HTTP client, a [[https://srfi.schemers.org/][Scheme Request for Implementation]].
 
 This SRFI is in /draft/ status.
-See also [[/srfi-18/][SRFI 18: Multithreading support]] and [[/srfi-275/][SRFI 275: URIs, IRIs, and basic paths]].
+See also [[/srfi-18/][SRFI 18: Multithreading support]], [[/srfi-180/][SRFI 180: JSON]], and [[/srfi-275/][SRFI 275: URIs, IRIs, and basic paths]].
 The full documentation for this SRFI can be found in the [[https://srfi.schemers.org/srfi-291/srfi-291.html][SRFI Document]].
 
 If you'd like to participate in the discussion of this SRFI, or report issues with it, please [[https://srfi.schemers.org/srfi-291/][join the SRFI-291 mailing list]] and send your message there.
